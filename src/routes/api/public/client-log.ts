@@ -1,12 +1,13 @@
 // Client-error drop box. The browser posts sanitized error strings here when
 // a save/post operation fails; entries are kept in /tmp on the server and the
-// GET handler returns them, so the failure reason is readable remotely (the
-// sandbox that develops this app cannot reach the VPS or its journal).
+// GET handler is restricted to trusted operations callers. Diagnostics can
+// contain customer details and must never be exposed to anonymous visitors.
 // Nitro's static handler only serves files that existed at build time, so
 // this must be a server route — a runtime file in .output/public 404s.
 // Only error text is accepted — no document data — and secrets-looking
 // tokens are stripped before writing.
 import { createFileRoute } from "@tanstack/react-router";
+import { verifyCronSecret } from "@/lib/cron-auth.server";
 
 const MAX_ENTRIES = 80;
 const MAX_LEN = 500;
@@ -15,6 +16,7 @@ const DEPLOY_LOG = "/tmp/canar-deploy.log";
 
 function sanitize(s: string) {
   return s
+    .replace(/[\r\n\u0000]/g, " ")
     .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g, "[jwt]")
     .replace(/sb_(secret|publishable)_[A-Za-z0-9_-]+/g, "[sb-key]")
     .replace(/(api[-_]?key|secret|token|password)["':\s=]+[^\s"',}]{6,}/gi, "$1=[redacted]")
@@ -47,6 +49,9 @@ export const Route = createFileRoute("/api/public/client-log")({
         return new Response("ok", { status: 200, headers: { "Cache-Control": "no-store" } });
       },
       GET: async ({ request }) => {
+        if (!verifyCronSecret(request)) {
+          return new Response("Unauthorized", { status: 401, headers: { "Cache-Control": "no-store" } });
+        }
         const url = new URL(request.url);
         const what = url.searchParams.get("what") ?? "errors";
         let out = "";

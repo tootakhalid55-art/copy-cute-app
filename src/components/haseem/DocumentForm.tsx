@@ -8,6 +8,10 @@ import { FilePreviewPane } from "./FilePreviewPane";
 import { toast } from "sonner";
 import type { InvoiceTemplate } from "@/lib/haseem/templates";
 import { useState, useRef, useEffect, useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useAuth } from "@/lib/haseem/auth";
+import { supabase } from "@/integrations/supabase/client";
+import { documentEditorTarget, loadDocumentForEditor } from "@/lib/accounting/document-editor";
 import { useNavigate } from "@tanstack/react-router";
 import { Plus, Trash2, Printer, Eye, X, Pencil, Upload, Check, Download } from "lucide-react";
 import QRCode from "qrcode";
@@ -26,7 +30,7 @@ import { useOrg } from "@/lib/db/org";
 import { toDocKind } from "@/lib/db/document-bridge";
 import { buildTokenVerifyUrl, newVerifyToken } from "@/lib/haseem/docSignature";
 import { listAttachments, getSignedUrl } from "@/lib/db/attachments";
-import { logClientEvent } from "@/lib/db/collections";
+import { DOC_KEYS, logClientEvent, mapDocRow, mapPartyRow } from "@/lib/db/collections";
 
 // Read a File as base64 data URL
 
@@ -49,17 +53,7 @@ function zatcaTLV(seller: string, vat: string, iso: string, total: string, taxAm
 
 type Line = { description: string; qty: number; price: number; tax: number; unit?: string; discount?: number };
 
-export function DocumentForm({
-  storageKey,
-  partyKey,
-  partyLabel,
-  title,
-  subtitle,
-  backTo,
-  docPrefix,
-  docId,
-  kind,
-}: {
+type DocumentFormProps = {
   storageKey: string;
   partyKey: string;
   partyLabel: string;
@@ -69,11 +63,58 @@ export function DocumentForm({
   docPrefix: string;
   docId?: string;
   kind?: DocKind;
-}) {
+};
+
+export function DocumentForm(props: DocumentFormProps) {
+  const { currentOrgId, ready } = useOrg();
+  const { user } = useAuth();
+  const enabled = ready && !!currentOrgId && !!user;
+  const scope = `${user?.id ?? ""}:${currentOrgId ?? ""}:${props.storageKey}:${props.docId ?? "new"}`;
+  const query = useQuery({
+    queryKey: ["document-editor", user?.id, currentOrgId, props.storageKey, props.docId],
+    enabled: enabled && !!props.docId,
+    queryFn: async () => {
+      const kinds = props.storageKey === "invoices"
+        ? ["sales_invoice", "standard_tax_invoice", "simplified_tax_invoice"]
+        : [DOC_KEYS[props.storageKey]].filter(Boolean);
+      const result = await loadDocumentForEditor(supabase, currentOrgId!, props.docId!, kinds);
+      return { document: mapDocRow(result.document), party: result.party ? mapPartyRow(result.party) : null };
+    },
+    staleTime: 0,
+    refetchOnMount: "always",
+    // Refetching while typing would overwrite the draft; explicit retry is available on failure.
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  if (!enabled) return <Shell><p role="status">اختر منشأة مصرحًا بها لتحميل المستند.</p></Shell>;
+  if (props.docId && (query.isPending || query.isFetching)) return <Shell><p role="status">جارٍ تحميل المستند وبنوده كاملة…</p></Shell>;
+  if (props.docId && (query.isError || !query.data)) return <Shell><div role="alert" className="rounded-xl bg-red-50 p-4 text-red-800">
+    <p>{query.error instanceof Error ? query.error.message : "تعذر تحميل المستند المطلوب"}</p>
+    <OutlineBtn type="button" onClick={() => void query.refetch()}>إعادة المحاولة</OutlineBtn>
+  </div></Shell>;
+  return <DocumentFormContents key={scope} {...props} loadedDocument={query.data?.document} loadedParty={query.data?.party} />;
+}
+
+function DocumentFormContents({
+  storageKey,
+  partyKey,
+  partyLabel,
+  title,
+  subtitle,
+  backTo,
+  docPrefix,
+  docId,
+  kind,
+  loadedDocument,
+  loadedParty,
+}: DocumentFormProps & { loadedDocument?: any; loadedParty?: any }) {
   const navigate = useNavigate();
-  const { items: parties, addAsync: addPartyAsync } = useCollection<any>(partyKey);
+  const active = useRef(true);
+  useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  const { items: listedParties, addAsync: addPartyAsync } = useCollection<any>(partyKey);
+  const parties = loadedParty && !listedParties.some((party) => party.id === loadedParty.id) ? [...listedParties, loadedParty] : listedParties;
   const { items: docs, addAsync, updateAsync } = useCollection<any>(storageKey);
-  const existing = docId ? docs.find((d) => d.id === docId) : null;
+  const existing = docId ? loadedDocument : null;
   const [org] = useKV<{ name: string; taxNumber: string; address?: string }>("org", {
     name: "شركة كنار الحديثة للمقاولات",
     taxNumber: "312756062700003",
@@ -363,6 +404,9 @@ export function DocumentForm({
   const [printing, setPrinting] = useState(false);
   const purchaseQrLabel = scannedQr?.raw ? "رمز المورد الأصلي" : "QR مولّد داخل النظام — ليس الرمز الأصلي للمورد";
   const handlePrint = async () => {
+    if (!active.current) return;
+    try { documentEditorTarget(docId, existing); }
+    catch (error) { toast.error(error instanceof Error ? error.message : "تعذر تحميل المستند"); return; }
     setPrinting(true);
     try {
       // For a purchase bill, fetch the supplier's original scanned file (if
@@ -379,6 +423,8 @@ export function DocumentForm({
         if (existing?.scannedOriginal && !attachments.length) throw new Error("لم يكتمل رفع الأصل بعد؛ أعد رفعه من قائمة المسح أو أرفقه بالفاتورة قبل الطباعة");
       }
 
+      const printQrDataUrl = usesSupplierZatcaQr ? await QRCode.toDataURL(scannedQr?.raw || makeZatcaQrPayload({ sellerName: party?.name || "", vatNumber: party?.taxNumber || "", issuedAtIso: new Date(`${date}T00:00:00`).toISOString(), totalWithVat: total, vatAmount: tax }), { margin: 4, width: 360, errorCorrectionLevel: "M" }) : usesZatcaQr ? qrDataUrl : undefined;
+      if (!active.current) return;
       await printDoc({
         kind: printKind,
         title: docTitle.ar,
@@ -398,7 +444,7 @@ export function DocumentForm({
         partyRole: printKind === "bill" ? "العميل" : printKind === "purchase-order" ? "المورد" : "العميل",
         currency: CUR,
         qrLabel: usesSupplierZatcaQr ? purchaseQrLabel : undefined,
-        qrDataUrl: usesSupplierZatcaQr ? await QRCode.toDataURL(scannedQr?.raw || makeZatcaQrPayload({ sellerName: party?.name || "", vatNumber: party?.taxNumber || "", issuedAtIso: new Date(`${date}T00:00:00`).toISOString(), totalWithVat: total, vatAmount: tax }), { margin: 4, width: 360, errorCorrectionLevel: "M" }) : usesZatcaQr ? qrDataUrl : undefined,
+        qrDataUrl: printQrDataUrl,
         branding,
         tpl,
         scanExtras,
@@ -488,7 +534,10 @@ export function DocumentForm({
 
   const [saving, setSaving] = useState(false);
   const save = async (finalStatus: string) => {
-    if (saving) return;
+    if (saving || isPostedDoc || !active.current) return;
+    let target: ReturnType<typeof documentEditorTarget>;
+    try { target = documentEditorTarget(docId, existing); }
+    catch (error) { toast.error(error instanceof Error ? error.message : "تعذر تحميل المستند"); return; }
     setSaving(true);
     logClientEvent(
       "save",
@@ -508,8 +557,9 @@ export function DocumentForm({
       ...(existing?.source === "ai-scan" ? { source: "ai-scan", scannedOriginal: existing.scannedOriginal, scanExtras: existing.scanExtras, supplierRef: existing.supplierRef, zatcaQr: scannedQr ? existing.zatcaQr : null, supplierReviewSource: scannedQr ? "zatca-qr" : existing.zatcaQr ? "registered-supplier" : existing.supplierReviewSource } : {}),
     };
     try {
-      if (existing) await updateAsync(existing.id, payload);
+      if (target.operation === "update") await updateAsync(target.id, payload);
       else await addAsync(payload);
+      if (!active.current) return;
       logClientEvent("save", `success key=${storageKey} status=${finalStatus}`);
       navigate({ to: backTo });
     } catch {

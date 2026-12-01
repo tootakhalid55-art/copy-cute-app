@@ -140,9 +140,10 @@ function isBrowser() {
 
 // ---- mappers ------------------------------------------------------------
 
-function mapPartyRow(r: any) {
+export function mapPartyRow(r: any) {
   const meta = r.meta ?? {};
   return {
+    ...meta,
     id: r.id,
     name: r.name,
     code: r.code ?? undefined,
@@ -157,7 +158,6 @@ function mapPartyRow(r: any) {
     payment_terms_days: r.payment_terms_days ?? 0,
     notes: r.notes ?? "",
     createdAt: r.created_at,
-    ...meta,
   };
 }
 
@@ -241,12 +241,13 @@ function mapDocLine(l: any) {
   };
 }
 
-function mapDocRow(r: any) {
+export function mapDocRow(r: any) {
   const meta = r.meta ?? {};
   const lines = Array.isArray(r.document_lines)
     ? [...r.document_lines].sort((a, b) => (a.position ?? 0) - (b.position ?? 0)).map(mapDocLine)
     : [];
   return {
+    ...meta,
     id: r.id,
     dbId: r.id,
     ref: r.doc_number,
@@ -270,7 +271,6 @@ function mapDocRow(r: any) {
     lines,
     verifyToken: meta.verify_token ?? undefined,
     createdAt: r.created_at,
-    ...meta,
   };
 }
 
