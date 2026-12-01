@@ -1,36 +1,62 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useMemo } from "react";
-import { useCollection } from "@/lib/haseem/store";
-import { ReportShell, ReportTable, money } from "@/components/haseem/ReportShell";
-import { normalizeJournalLines } from "@/lib/accounting/ledger";
+import { useState } from "react";
+import { ReportShell, DateRange, ReportTable, money } from "@/components/haseem/ReportShell";
+import { FinancialReportStatus } from "@/components/haseem/FinancialReportStatus";
+import { localReportDate } from "@/lib/accounting/financial-reports";
+import { useFinancialReport } from "@/lib/accounting/use-financial-report";
 
 export const Route = createFileRoute("/reports/trial-balance")({
   head: () => ({ meta: [{ title: "ميزان المراجعة — كنار المحاسبية" }] }),
   component: TB,
 });
-
 function TB() {
-  const { items: accounts } = useCollection<any>("accounts");
-  const { items: entries } = useCollection<any>("journal-entries");
-  const rows = useMemo(() => {
-    return accounts.map((a) => {
-      let dr = 0, cr = 0;
-      entries.forEach((e) => normalizeJournalLines(e).forEach((l) => {
-        if (l.accountCode === a.code) { dr += Number(l.debit || 0); cr += Number(l.credit || 0); }
-      }));
-      const bal = Number(a.openingBalance || 0) + dr - cr;
-      return { a, dr, cr, bal };
-    }).filter((r) => r.dr || r.cr || r.bal);
-  }, [accounts, entries]);
-  const totalDr = rows.reduce((s, r) => s + r.dr, 0);
-  const totalCr = rows.reduce((s, r) => s + r.cr, 0);
+  const today = localReportDate();
+  const [from, setFrom] = useState(today.slice(0, 4) + "-01-01"),
+    [to, setTo] = useState(today);
+  const state = useFinancialReport(from, to);
+  const rows = (state.report?.rows || []).filter(
+    (r) => r.opening || r.debit || r.credit || r.closing,
+  );
+  const sides = (value: number) => [Math.max(0, value), Math.max(0, -value)];
+  const values = rows.map((r) => [...sides(r.opening), r.debit, r.credit, ...sides(r.closing)]);
+  const totals = values.reduce((sum, row) => sum.map((n, i) => n + row[i]), [0, 0, 0, 0, 0, 0]);
+  const headers = [
+    "الرقم",
+    "الحساب",
+    "افتتاحي مدين",
+    "افتتاحي دائن",
+    "حركة مدين",
+    "حركة دائن",
+    "ختامي مدين",
+    "ختامي دائن",
+  ];
   return (
-    <ReportShell title="ميزان المراجعة" subtitle="إجماليات المدين والدائن لكل حساب"
-      exportRows={() => ({ headers: ["الرقم", "الحساب", "مدين", "دائن", "الرصيد"], rows: rows.map((r) => [r.a.code, r.a.name, r.dr, r.cr, r.bal]) })}>
-      <ReportTable headers={["الرقم", "الحساب", "النوع", "مدين", "دائن", "الرصيد"]}
-        rows={rows.map((r) => [r.a.code, r.a.name, r.a.type, money(r.dr), money(r.cr), money(r.bal)])}
-        totalsRow={["", "الإجمالي", "", money(totalDr), money(totalCr), ""]} />
+    <ReportShell
+      title="ميزان المراجعة"
+      subtitle="أرصدة افتتاحية وحركة الفترة وأرصدة ختامية"
+      actionsDisabled={state.blocked}
+      filters={<DateRange from={from} to={to} setFrom={setFrom} setTo={setTo} />}
+      exportRows={() => ({
+        headers: ["المنشأة", "من", "إلى", "العملة", ...headers],
+        rows: rows.map((r, i) => [
+          state.organization,
+          from,
+          to,
+          state.currency,
+          r.account.code,
+          r.account.name,
+          ...values[i],
+        ]),
+      })}
+    >
+      <FinancialReportStatus state={state} from={from} to={to} />
+      {!state.error && state.report && (
+        <ReportTable
+          headers={headers}
+          rows={rows.map((r, i) => [r.account.code, r.account.name, ...values[i].map(money)])}
+          totalsRow={["", "الإجمالي", ...totals.map(money)]}
+        />
+      )}
     </ReportShell>
   );
 }
-

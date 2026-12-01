@@ -1,0 +1,25 @@
+name: Accounting and isolation checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - name: Financial calculations and tenant isolation (isolated database)
+        run: node --test tests/accounting/financial-reports.mjs tests/accounting/dashboard-summary.mjs tests/accounting/voucher-movement.mjs tests/accounting/document-editor.mjs tests/accounting/business-tools.mjs tests/accounting/vat-return.mjs tests/accounting/sales-reference-templates.mjs tests/security/public-operations.mjs tests/security/finance-rpc-isolation.mjs tests/security/platform-admin-contract.mjs
+      - run: npm run build
